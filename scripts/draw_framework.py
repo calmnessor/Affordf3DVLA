@@ -160,8 +160,8 @@ def main() -> None:
     ax.text(
         4.5,
         95.3,
-        "Streamlined 3-Module Architecture:  WNM VGGT-Ω (Patch + Scene)  →  Affordance Focus  →  Single-Gate UMA (64 slots)  →  Zero-Init π0.5",
-        fontsize=9.0,
+        "WNM VGGT-Ω (Patch + Scene)  →  Task-Conditioned 3D Affordance  →  Selective UMA (ToMe + c_k·η_k)  →  Synergistic [Z^mem; Q^obs] π0.5",
+        fontsize=8.6,
         color="#475569",
         va="center",
         ha="left",
@@ -194,43 +194,43 @@ def main() -> None:
     # BAND 1 (TOP): Trajectory Self-Supervision & 64-Slot Memory Bank
     # ------------------------------------------------------------------
     draw_box(ax, 9.5, 76.2, 58.5, 14.2, fc="#FFF1F2", ec="#E11D48", lw=1.3, ls="--", r=1.6, zorder=3)
-    ax.text(38.75, 88.2, "Trajectory Self-Supervised Affordance Labels (Zero Manual)", fontsize=8.1, fontweight="bold", color="#9F1239", ha="center", va="center", zorder=4)
+    ax.text(38.75, 88.2, "Trajectory Self-Supervised 3D Affordance Labels (Zero Manual)", fontsize=8.0, fontweight="bold", color="#9F1239", ha="center", va="center", zorder=4)
     ax.text(
         38.75,
         83.1,
-        "• Gripper Close / Open  →  Interaction Type  y_type ∈ {none, grasp, place}\n"
-        "• Post-Contact Motion (t → t+10)  →  3D Direction  d_gt (Translation-Invariant)\n"
-        "• Calibration-Free: No camera extrinsics or pixel projection required",
-        fontsize=7.6,
+        "• Action Type  y_type ∈ {0: none, 1: grasp, 2: place} (with real negatives)\n"
+        "• 3D Motion Dir  d_gt  +  Relative 3D Offset  Δp_aff = p_eef(t_ev) − p_eef(t)\n"
+        "• Real Frame Indices step_idx (Δt)  &  Calibration-Free Base Coordinates",
+        fontsize=7.4,
         color="#881337",
         ha="center",
         va="center",
-        linespacing=1.45,
+        linespacing=1.42,
         zorder=4,
     )
-    ax.text(38.75, 77.6, "Offline precomputation per episode (keyframe_labeler.py)", fontsize=7.3, style="italic", color="#BE123C", ha="center", va="center", zorder=4)
+    ax.text(38.75, 77.6, "Offline precomputation + FPS metadata sync (keyframe_labeler.py)", fontsize=7.2, style="italic", color="#BE123C", ha="center", va="center", zorder=4)
 
     draw_box(ax, 74.0, 75.8, 105.5, 15.0, fc="#FEF3C7", ec="#D97706", lw=1.8, r=1.8, zorder=3)
-    ax.text(126.75, 88.6, "Persistent 3D Affordance Memory Bank  M_t   (N_m ≤ 64 compact slots)", fontsize=9.8, fontweight="bold", color="#92400E", ha="center", va="center", zorder=4)
+    ax.text(126.75, 88.6, "Persistent 3D Affordance Memory Bank  M_t   (N_m ≤ 64 slots, ToMe Consolidated)", fontsize=9.5, fontweight="bold", color="#92400E", ha="center", va="center", zorder=4)
 
     slot_specs = [
-        (77.0, "#DBEAFE", "#2563EB", "Slot 1: Handle\nh_1, grasp, d_1\nt_1"),
-        (96.0, "#DCFCE7", "#16A34A", "Slot 2: Bowl\nh_2, grasp, d_2\nt_2"),
-        (115.0, "#FCE7F3", "#DB2777", "Slot 3: Drawer\nh_3, place, d_3\nt_3"),
-        (134.0, "#F3F4F6", "#6B7280", "Slot k: Static\nh_k, none\nη_k ≈ 0.06"),
+        (77.0, "#DBEAFE", "#2563EB", "Slot 1: Handle\nh_1, grasp, Δp_1\nt_1"),
+        (96.0, "#DCFCE7", "#16A34A", "Slot 2: Bowl\nh_2, grasp, Δp_2\nt_2"),
+        (115.0, "#FCE7F3", "#DB2777", "Slot 3: Plate\nh_3, place, Δp_3\nt_3"),
+        (134.0, "#F3F4F6", "#6B7280", "Unmatched Slot\nc_k ≈ 0 ⇒ η_k ≈ 0\n(>95% preserved)"),
     ]
     for sx, sfc, sec, stxt in slot_specs:
         draw_box(ax, sx, 79.4, 17.2, 7.2, fc=sfc, ec=sec, lw=1.2, r=1.0, zorder=4)
-        ax.text(sx + 8.6, 83.0, stxt, fontsize=7.4, color="#1E293B", ha="center", va="center", linespacing=1.25, zorder=5)
+        ax.text(sx + 8.6, 83.0, stxt, fontsize=7.3, color="#1E293B", ha="center", va="center", linespacing=1.25, zorder=5)
     ax.text(154.0, 83.0, "•••", fontsize=14, fontweight="bold", color="#B45309", ha="center", va="center", zorder=5)
     draw_box(ax, 157.5, 79.4, 19.2, 7.2, fc="#FFFBEB", ec="#D97706", lw=1.1, ls=":", r=1.0, zorder=4)
-    ax.text(167.1, 83.0, "Novel if max A < τ\nand s > 0.5\n(Evict stalest slot)", fontsize=7.2, color="#92400E", ha="center", va="center", linespacing=1.25, zorder=5)
+    ax.text(167.1, 83.0, "Cos < τ & s > 0.5\nToMe merge closest\npair (MemoryVLA)", fontsize=7.0, color="#92400E", ha="center", va="center", linespacing=1.25, zorder=5)
 
     ax.text(
         126.75,
         77.3,
-        "Each slot stores:  (4D feature h_k ∈ ℝ^768,   Affordance f_k^aff = [p_none, p_grasp, p_place, dir] ∈ ℝ^6,   last_step t_k^m)",
-        fontsize=7.4,
+        "Each slot stores:  (4D feature h_k ∈ ℝ^512,   Affordance f_k^aff = [p_none, p_grasp, p_place, dir, Δp_aff] ∈ ℝ^9,   frame_idx t_k^m)",
+        fontsize=7.3,
         color="#78350F",
         ha="center",
         va="center",
@@ -251,7 +251,7 @@ def main() -> None:
     ax.text(
         38.75,
         51.0,
-        "Frozen Aggregator\n(Patch + Scene Tokens)\n+ WNM 4D Adapter\n→ G_t [B, 32, 768]",
+        "Frozen Aggregator\n(Patch + Scene Tokens)\n+ WNM 4D Adapter\n→ G_t [B, 32, 512]",
         fontsize=7.3,
         color="#7C2D12",
         ha="center",
@@ -260,19 +260,19 @@ def main() -> None:
         zorder=4,
     )
 
-    # [Novel 1] Affordance Focus Head
+    # [Novel 1] Task-Conditioned Affordance Focus Head
     draw_box(ax, 53.5, 44.5, 30.0, 19.5, fc="#CCFBF1", ec="#0D9488", lw=2.0, r=1.6, zorder=3)
-    ax.text(68.5, 61.5, "Affordance Focus Head", fontsize=9.3, fontweight="bold", color="#115E59", ha="center", va="center", zorder=4)
+    ax.text(68.5, 61.5, "Task-Cond Affordance Focus", fontsize=9.1, fontweight="bold", color="#115E59", ha="center", va="center", zorder=4)
     draw_badge(ax, 68.5, 58.3, "Innovation 1", fc="#0D9488", ec="#0F766E", tc="#FFFFFF", fs=7.2, w=11.5, h=2.4)
     ax.text(
         68.5,
-        51.2,
-        "Saliency Head [3] + Motion Dir [3]\nResidual Focus over 32 4D tokens:\nQ^obs = G_t · (1 + α·s̃) + Embed(f^aff)\n→ [B, 32, 768] + (obs_aff, score)",
-        fontsize=7.2,
+        51.0,
+        "G̃_t = G_t + CrossAttn(G_t, L_task)\nCls [none/grasp/place] + Dir + Δp_aff [3]\nQ^obs = G̃_t·(1+α·s̃) + Embed(f^aff∈ℝ^9)\n→ [B, 32, 512] + (obs_aff, score s_i)",
+        fontsize=7.0,
         color="#134E4A",
         ha="center",
         va="center",
-        linespacing=1.32,
+        linespacing=1.30,
         zorder=4,
     )
 
@@ -280,28 +280,28 @@ def main() -> None:
     concat_c = Circle((89.5, 54.25), radius=2.2, facecolor="#FFFFFF", edgecolor="#0F766E", linewidth=1.8, zorder=5)
     ax.add_patch(concat_c)
     ax.text(89.5, 54.25, "⊕", fontsize=14, fontweight="bold", color="#0F766E", ha="center", va="center", zorder=6)
-    ax.text(94.2, 58.0, "Q^uni\n[48, 768]", fontsize=7.0, fontweight="bold", color="#0F766E", ha="center", va="center", zorder=5)
+    ax.text(94.2, 58.0, "Q^uni\n[48, 512]", fontsize=7.0, fontweight="bold", color="#0F766E", ha="center", va="center", zorder=5)
 
-    # [Novel 2] Single-Gate Affordance-UMA
+    # [Novel 2] Selective Affordance-UMA
     draw_box(ax, 98.5, 43.8, 51.0, 21.0, fc="#EDE9FE", ec="#7C3AED", lw=2.0, r=1.6, zorder=3)
-    ax.text(124.0, 62.3, "Single-Gate Affordance-UMA  (L = 4 layers)", fontsize=9.4, fontweight="bold", color="#4C1D95", ha="center", va="center", zorder=4)
+    ax.text(124.0, 62.3, "Affordance-Guided Selective UMA  (L = 2, d = 512)", fontsize=9.1, fontweight="bold", color="#4C1D95", ha="center", va="center", zorder=4)
     draw_badge(ax, 124.0, 59.1, "Innovation 2", fc="#7C3AED", ec="#5B21B6", tc="#FFFFFF", fs=7.2, w=11.5, h=2.4)
 
     draw_box(ax, 100.0, 50.0, 22.0, 7.2, fc="#FFFFFF", ec="#8B5CF6", lw=1.1, r=1.0, zorder=4)
-    ax.text(111.0, 53.6, "Self-Attention\nQ^obs ↔ Q^read\n(Task Highlights Targets)", fontsize=7.2, color="#5B21B6", ha="center", va="center", linespacing=1.22, zorder=5)
+    ax.text(111.0, 53.6, "Self-Attention\nQ^obs ↔ Q^read\n(Task Queries Memory)", fontsize=7.2, color="#5B21B6", ha="center", va="center", linespacing=1.22, zorder=5)
 
     draw_box(ax, 123.8, 50.0, 24.2, 7.2, fc="#FFFFFF", ec="#8B5CF6", lw=1.1, r=1.0, zorder=4)
-    ax.text(135.9, 53.6, "Time-Biased Cross-Attn\nQ^uni × K_mem^T (+ B_T)\nOutputs A^match [32×64]", fontsize=7.2, color="#5B21B6", ha="center", va="center", linespacing=1.22, zorder=5)
+    ax.text(135.9, 53.6, "Selective Cross-Attn\nQ^uni × K_mem^T (+ TimePE)\nÃ_ik = s_i · A_ik [32×64]", fontsize=7.1, color="#5B21B6", ha="center", va="center", linespacing=1.22, zorder=5)
 
     draw_box(ax, 100.0, 45.0, 22.0, 4.0, fc="#DCFCE7", ec="#16A34A", lw=1.1, r=0.8, zorder=4)
-    ax.text(111.0, 47.0, "Read: Z^mem [16, 768]", fontsize=7.3, fontweight="bold", color="#166534", ha="center", va="center", zorder=5)
+    ax.text(111.0, 47.0, "Read: Z^mem [16, 512]", fontsize=7.3, fontweight="bold", color="#166534", ha="center", va="center", zorder=5)
 
     draw_box(ax, 123.8, 45.0, 24.2, 4.0, fc="#FAE8FF", ec="#A21CAF", lw=1.1, r=0.8, zorder=4)
-    ax.text(135.9, 47.0, "Write: η_k (Updates h_k, f_k^aff)", fontsize=6.9, fontweight="bold", color="#86198F", ha="center", va="center", zorder=5)
+    ax.text(135.9, 47.0, "Write: η_k = c_k · σ(MLP)", fontsize=7.1, fontweight="bold", color="#86198F", ha="center", va="center", zorder=5)
 
     # Q^read
     draw_box(ax, 78.5, 36.2, 22.0, 4.8, fc="#FEF9C3", ec="#CA8A04", lw=1.3, r=1.0, zorder=5)
-    ax.text(89.5, 38.6, "Q^read [16, 768]\n(q_learn + Proj(L_pool))", fontsize=7.0, fontweight="bold", color="#854D0E", ha="center", va="center", linespacing=1.2, zorder=6)
+    ax.text(89.5, 38.6, "Q^read [16, 512]\n(q_learn + Proj(L_task_pool))", fontsize=6.9, fontweight="bold", color="#854D0E", ha="center", va="center", linespacing=1.2, zorder=6)
 
     # ------------------------------------------------------------------
     # BAND 3 (BOTTOM): SigLIP -> GatedGeoFusion -> PaliGemma-3B -> Action Expert
@@ -320,8 +320,8 @@ def main() -> None:
     ax.text(
         117.25,
         23.4,
-        "h = FFN(CrossAttn(img_emb, Z^mem))\nout = img_emb + (1 − g) · h   (g≈0.98 at init)",
-        fontsize=7.2,
+        "h = FFN(CA(img_emb, [Z^mem; Q^obs]))\nout = img_emb + (1 − g) · h   (g≈0.98 at init)",
+        fontsize=6.8,
         color="#064E3B",
         ha="center",
         va="center",
@@ -377,29 +377,30 @@ def main() -> None:
     draw_arrow(ax, (132.5, 27.2), (137.0, 27.2), color="#059669", lw=1.8)
     draw_arrow(ax, (158.5, 24.0), (162.5, 24.0), color="#EA580C", lw=1.8)
 
-    # Language Tokens -> PaliGemma AND -> Q^read
+    # Language Tokens -> PaliGemma, -> Affordance Focus, AND -> Q^read
     draw_polyline(ax, [(51.0, 15.9), (134.0, 15.9), (137.0, 18.5)], color="#2563EB", lw=1.6)
-    draw_polyline(ax, [(68.0, 15.9), (68.0, 38.6), (78.5, 38.6)], color="#CA8A04", lw=1.5, halo=True)
-    ax.text(68.0, 32.5, "Lang Pool", fontsize=7.2, fontweight="bold", color="#A16207", ha="center", va="center",
+    draw_polyline(ax, [(68.0, 15.9), (68.0, 44.5)], color="#CA8A04", lw=1.5, halo=True)
+    draw_polyline(ax, [(68.0, 38.6), (78.5, 38.6)], color="#CA8A04", lw=1.5, halo=True)
+    ax.text(68.0, 31.0, "Pure Task L_task", fontsize=7.0, fontweight="bold", color="#A16207", ha="center", va="center",
             bbox=dict(boxstyle="round,pad=0.25", fc="#FFFFFF", ec="#FDE68A", lw=0.7), zorder=6)
 
     draw_arrow(ax, (89.5, 41.0), (89.5, 52.05), color="#CA8A04", lw=1.6)
 
-    # Z^mem down from UMA into GatedGeoFusion
+    # Synergistic [Z^mem; Q^obs] down from UMA + Current into GatedGeoFusion
     draw_polyline(ax, [(114.5, 45.0), (114.5, 34.0)], color="#16A34A", lw=2.0, halo=True)
-    ax.text(122.0, 38.8, "Z^mem [16, 768]", fontsize=7.7, fontweight="bold", color="#15803D", ha="center", va="center", zorder=6)
+    ax.text(124.5, 38.8, "[Z^mem(16); Q^obs(32)] [48, 512]", fontsize=7.2, fontweight="bold", color="#15803D", ha="center", va="center", zorder=6)
 
     # Read & Write arrows between Memory Bank and UMA
     draw_arrow(ax, (118.0, 75.8), (118.0, 64.8), color="#D97706", lw=2.4, mutation_scale=15.0)
-    ax.text(126.2, 70.3, "Read:\nK, V + PE_T^rel", fontsize=7.5, fontweight="bold", color="#B45309", ha="center", va="center", linespacing=1.2, zorder=6)
+    ax.text(126.2, 70.3, "Read:\nK, V + TimeEnc(Δt)", fontsize=7.4, fontweight="bold", color="#B45309", ha="center", va="center", linespacing=1.2, zorder=6)
 
     draw_arrow(ax, (137.5, 64.8), (137.5, 75.8), color="#9333EA", lw=2.4, mutation_scale=15.0)
-    ax.text(158.0, 70.3, "Write-Back (A^match → η_k):\nUpdate h_k, f_k^aff  |  Overwrite Stalest", fontsize=7.5, fontweight="bold", color="#7E22CE", ha="center", va="center", linespacing=1.25, zorder=6)
+    ax.text(158.0, 70.3, "Selective Write (Ã = s·A → c_k·η_k):\nProtected Update | ToMe Merge", fontsize=7.4, fontweight="bold", color="#7E22CE", ha="center", va="center", linespacing=1.25, zorder=6)
 
     # ------------------------------------------------------------------
     # Clean 2-Loss Supervision Callouts
     # ------------------------------------------------------------------
-    draw_badge(ax, 68.5, 70.3, "L_affordance (Cls + 3D Dir)", fc="#FEF2F2", ec="#DC2626", tc="#991B1B", fs=7.3, w=22.0, h=2.8)
+    draw_badge(ax, 68.5, 70.3, "L_aff (Cls w/ none + Dir + Δp_aff)", fc="#FEF2F2", ec="#DC2626", tc="#991B1B", fs=7.0, w=28.0, h=2.8)
     draw_arrow(ax, (48.0, 76.2), (62.0, 71.7), color="#DC2626", lw=1.3, ls="--", mutation_scale=10.0)
     draw_arrow(ax, (68.5, 64.0), (68.5, 68.9), color="#DC2626", lw=1.3, ls="--", mutation_scale=9.5)
 
@@ -413,8 +414,8 @@ def main() -> None:
     ax.text(
         93.25,
         6.7,
-        "Clean 2-Loss Training Objective:   L = L_flow_action  +  λ_a L_affordance     (+ optional stop-grad L_temporal)",
-        fontsize=9.5,
+        "Objective:  L = L_flow + λ_a (L_cls(none+pos) + 0.5 L_dir + 0.5 L_pos + 0.05 L_sparse)    (+ optional stop-grad L_temporal)",
+        fontsize=9.1,
         fontweight="bold",
         color="#0F172A",
         ha="center",
@@ -424,9 +425,9 @@ def main() -> None:
     ax.text(
         93.25,
         3.7,
-        "2×A100 Sequence Training:  History steps (t = 0 .. S−2) run WNM VGGT-Ω + Affordance-UMA only (BPTT last 2 steps);  "
-        "PaliGemma-3B + Action Expert run on final step (t = S−1) only.",
-        fontsize=8.2,
+        "Training & Eval Alignment:  Official pi0.5 Preprocessor + Dynamic Dataset FPS + Per-Step WNM Queue;  "
+        "History steps (0..S−2) run WNM + Affordance-UMA only.",
+        fontsize=8.1,
         color="#475569",
         ha="center",
         va="center",

@@ -434,14 +434,15 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         self.time_mlp_in = nn.Linear(action_expert_config.width, action_expert_config.width)
         self.time_mlp_out = nn.Linear(action_expert_config.width, action_expert_config.width)
 
-        # Streamlined AffordMem-Pi0.5: WNM VGGT-Omega -> Affordance Focus -> Single-Gate UMA
+        # AffordMem-Pi0.5: WNM VGGT-Omega -> Language-Conditioned Affordance Focus -> Selective UMA
         self.wnm_conditioner: WNMGeometryConditioner | MockWNMGeometryConditioner | None = None
         self.afford_encoder: WNMAffordanceFocusEncoder | None = None
         self.afford_uma: AffordanceUMABank | None = None
         self.mem_fusion: GatedGeoFusion | None = None
         self.prefix_projector: ZeroInitPrefixProjector | None = None
+        self.geo_stream_type_emb: nn.Parameter | None = None
         if config.use_wnm_geometry:
-            if config.use_mock_wnm or not config.wnm_geometry_checkpoint:
+            if config.use_mock_wnm:
                 self.wnm_conditioner = MockWNMGeometryConditioner(
                     output_dim=config.afford_d_mem,
                     history_len=config.wnm_geometry_history,
@@ -453,7 +454,10 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
             self.afford_encoder = WNMAffordanceFocusEncoder(
                 d_mem=config.afford_d_mem,
+                d_lang=paligemma_config.width,
+                num_heads=config.afford_uma_heads,
                 use_afford_focus=config.use_afford_focus,
+                use_pos_head=config.afford_use_pos_head,
             )
             if config.use_long_term_uma:
                 self.afford_uma = AffordanceUMABank(
@@ -463,9 +467,13 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
                     num_layers=config.afford_uma_layers,
                     num_heads=config.afford_uma_heads,
                     max_slots=config.afford_max_slots,
-                    novel_threshold=config.afford_novel_threshold,
+                    novel_cos_threshold=config.afford_novel_cos_threshold,
                     use_uma=config.afford_use_uma,
+                    use_afford_write=config.use_afford_focus,
+                    aff_dim=WNMAffordanceFocusEncoder.AFF_DIM,
                 )
+                if config.afford_concat_current_geom:
+                    self.geo_stream_type_emb = nn.Parameter(torch.zeros(2, config.afford_d_mem))
             if config.afford_memory_inject_mode == "gated_fusion":
                 self.mem_fusion = GatedGeoFusion(
                     obs_dim=paligemma_config.width,
@@ -1010,6 +1018,8 @@ class PI05Policy(PreTrainedPolicy):
         }
         self._afford_mem_state: AffordMemoryState | None = None
         self._wnm_history_queue: deque[Tensor] = deque(maxlen=self.config.wnm_geometry_history)
+        self._env_step_counter: int = 0
+        self._wnm_step_pushed: bool = False
 
     def init_rtc_processor(self):
         """Initialize RTC processor if RTC is enabled in config."""
@@ -1107,6 +1117,10 @@ class PI05Policy(PreTrainedPolicy):
 
         self.eval()
 
+        # Keep WNM consecutive-frame queue aligned with per-step training even across action chunks
+        if self.config.use_wnm_geometry and self.model.wnm_conditioner is not None:
+            self._push_online_wnm_frame(batch)
+
         # Action queue logic for n_action_steps > 1
         if len(self._action_queue) == 0:
             actions = self.predict_action_chunk(batch)[:, : self.config.n_action_steps]
@@ -1115,11 +1129,32 @@ class PI05Policy(PreTrainedPolicy):
 
         return self._action_queue.popleft()
 
-    def _encode_language_pool(self, tokens: Tensor, masks: Tensor) -> Tensor:
-        """Compute masked mean of PaliGemma language embeddings without extra CLIP encoder."""
-        lang_emb = self.model.paligemma_with_expert.embed_language_tokens(tokens)
-        m = masks.to(lang_emb.dtype).unsqueeze(-1)
-        return (lang_emb * m).sum(dim=1) / m.sum(dim=1).clamp_min(1.0)
+    def _encode_task_language(
+        self,
+        batch: dict[str, Tensor],
+        fallback_tokens: Tensor,
+        fallback_masks: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Encode pure task instructions (without discretized robot state) for Affordance & UMA."""
+        device = fallback_tokens.device
+        raw_tok = batch.get("task_lang_tokens", fallback_tokens)
+        raw_mask = batch.get("task_lang_attention_mask", fallback_masks)
+        l_tok = (raw_tok[:, -1] if raw_tok.ndim == 3 else raw_tok).to(device)
+        l_mask = (raw_mask[:, -1] if raw_mask.ndim == 3 else raw_mask).to(device)
+        lang_seq = self.model.paligemma_with_expert.embed_language_tokens(l_tok)
+        m = l_mask.to(lang_seq.dtype).unsqueeze(-1)
+        lang_pool = (lang_seq * m).sum(dim=1) / m.sum(dim=1).clamp_min(1.0)
+        return lang_seq, l_mask, lang_pool
+
+    def _fuse_memory_and_current(self, z_mem: Tensor, q_obs: Tensor) -> Tensor:
+        """Concatenate retrieved history memory and current 4D geometry tokens with stream embeddings."""
+        if self.model.geo_stream_type_emb is not None and self.config.afford_concat_current_geom:
+            emb = self.model.geo_stream_type_emb.to(z_mem.dtype)
+            return torch.cat(
+                [z_mem + emb[0].view(1, 1, -1), q_obs + emb[1].view(1, 1, -1)],
+                dim=1,
+            )
+        return z_mem
 
     def _extract_step_images(self, batch: dict[str, Tensor], step_idx: int) -> list[Tensor]:
         """Preprocess step `step_idx` images from [B, S, C, H, W] batch to [-1, 1]."""
@@ -1131,8 +1166,8 @@ class PI05Policy(PreTrainedPolicy):
         images, _ = self._preprocess_images(step_batch)
         return images
 
-    def _prepare_online_wnm_history(self, batch: dict[str, Tensor]) -> Tensor:
-        """Maintain a rolling T_wnm-frame buffer for online WNM VGGT-Omega evaluation."""
+    def _push_online_wnm_frame(self, batch: dict[str, Tensor]) -> Tensor:
+        """Push current frame on every control step to keep WNM 4-frame consecutive history."""
         img_key = self.config.wnm_geometry_image_key
         if img_key not in batch:
             present = [k for k in self.config.image_features if k in batch]
@@ -1144,9 +1179,11 @@ class PI05Policy(PreTrainedPolicy):
             frame = frame.permute(0, 3, 1, 2)
         if not hasattr(self, "_wnm_history_queue"):
             self._wnm_history_queue = deque(maxlen=self.config.wnm_geometry_history)
+        self._wnm_history_queue.append(frame)
         while len(self._wnm_history_queue) < self.config.wnm_geometry_history:
             self._wnm_history_queue.append(frame)
-        self._wnm_history_queue.append(frame)
+        self._env_step_counter = getattr(self, "_env_step_counter", 0) + 1
+        self._wnm_step_pushed = True
         return torch.stack(list(self._wnm_history_queue), dim=1)  # [B, T_wnm, 3, H, W]
 
     @torch.no_grad()
@@ -1160,11 +1197,29 @@ class PI05Policy(PreTrainedPolicy):
 
         z_mem = None
         if self.config.use_wnm_geometry and self.model.wnm_conditioner is not None:
-            wnm_hist = self._prepare_online_wnm_history(batch).to(tokens.device)
+            if "wnm_geometry_history" in batch and batch["wnm_geometry_history"].ndim == 5:
+                wnm_hist = batch["wnm_geometry_history"].to(tokens.device)
+            elif not getattr(self, "_wnm_step_pushed", False):
+                wnm_hist = self._push_online_wnm_frame(batch).to(tokens.device)
+            else:
+                wnm_hist = torch.stack(list(self._wnm_history_queue), dim=1).to(tokens.device)
+            self._wnm_step_pushed = False
+
             geom_tokens = self.model.wnm_conditioner(wnm_hist)
-            enc_out = self.model.afford_encoder(geom_tokens)
+            lang_seq, lang_mask, lang_pool = self._encode_task_language(batch, tokens, masks)
+            enc_out = self.model.afford_encoder(geom_tokens, lang_tokens=lang_seq, lang_mask=lang_mask)
+
             if self.config.use_long_term_uma and self.model.afford_uma is not None:
-                lang_pool = self._encode_language_pool(tokens, masks)
+                b = enc_out["q_obs"].shape[0]
+                if "frame_index" in batch:
+                    fi = batch["frame_index"].to(device=enc_out["q_obs"].device, dtype=torch.float32)
+                    step_idx = fi[:, -1] if fi.ndim > 1 else fi.reshape(b)
+                else:
+                    step_idx = torch.full(
+                        (b,),
+                        float(max(0, getattr(self, "_env_step_counter", 1) - 1)),
+                        device=enc_out["q_obs"].device,
+                    )
                 cur_state = getattr(self, "_afford_mem_state", None)
                 if cur_state is not None:
                     cur_state = cur_state.to(enc_out["q_obs"].device)
@@ -1174,9 +1229,11 @@ class PI05Policy(PreTrainedPolicy):
                     enc_out["obs_aff"],
                     enc_out["aff_score"],
                     lang_pool,
+                    step_idx=step_idx,
                     detach_state=True,
                 )
                 self._afford_mem_state = next_state
+                z_mem = self._fuse_memory_and_current(z_mem, enc_out["q_obs"])
             else:
                 z_mem = enc_out["q_obs"]
 
@@ -1192,7 +1249,7 @@ class PI05Policy(PreTrainedPolicy):
     def forward_sequence(self, batch: dict[str, Tensor], reduction: str = "mean") -> tuple[Tensor, dict]:
         """Memory-efficient sequence training for 2xA100:
         History steps (0..S-2) only run WNM VGGT-Omega + Affordance Focus + UMA;
-        Final step (S-1) runs full PaliGemma + Action Expert conditioned on z_mem.
+        Final step (S-1) runs full PaliGemma + Action Expert conditioned on [z_mem; q_obs].
         """
         if not self.config.use_wnm_geometry or self.model.wnm_conditioner is None:
             raise RuntimeError("forward_sequence requires config.use_wnm_geometry=True")
@@ -1218,29 +1275,35 @@ class PI05Policy(PreTrainedPolicy):
                 raise ValueError(f"Expected 4D or 5D image tensor, got {tuple(raw_img.shape)}")
         seq_len = wnm_seq.shape[1]
 
-        lang_pool = (
-            self._encode_language_pool(tokens_cur, masks_cur)
-            if (self.config.use_long_term_uma and self.model.afford_uma is not None)
-            else None
-        )
+        lang_seq, lang_mask, lang_pool = self._encode_task_language(batch, tokens_cur, masks_cur)
         bptt_k = max(1, min(seq_len, self.config.memory_bptt_steps))
         grad_start = seq_len - bptt_k
 
         mem_state: AffordMemoryState | None = None
         last_uma_aux = None
+        last_enc_out = None
         z_mem = None
-        aff_losses, temp_losses = [], []
+        aff_cls_losses, aff_dir_losses, aff_pos_losses, aff_losses, temp_losses = [], [], [], [], []
 
         aff_type_seq = batch.get("aff_type")
         aff_dir_seq = batch.get("aff_dir")
+        aff_rel_xyz_seq = batch.get("aff_rel_xyz")
         aff_valid_seq = batch.get("aff_valid")
+        aff_pos_valid_seq = batch.get("aff_pos_valid")
+        step_frame_indices = batch.get("step_frame_indices")
 
         for t in range(seq_len):
             keep_grad = t >= grad_start
             hist_t = wnm_seq[:, t].to(device)
+            step_idx_t = (
+                step_frame_indices[:, t].to(device)
+                if (step_frame_indices is not None and step_frame_indices.ndim == 2)
+                else None
+            )
             with torch.set_grad_enabled(keep_grad):
                 geom_tokens = self.model.wnm_conditioner(hist_t)
-                enc_out = self.model.afford_encoder(geom_tokens)
+                enc_out = self.model.afford_encoder(geom_tokens, lang_tokens=lang_seq, lang_mask=lang_mask)
+                last_enc_out = enc_out
 
                 if self.config.use_long_term_uma and self.model.afford_uma is not None:
                     prev_feats = mem_state.feats if mem_state is not None else None
@@ -1250,6 +1313,7 @@ class PI05Policy(PreTrainedPolicy):
                         enc_out["obs_aff"],
                         enc_out["aff_score"],
                         lang_pool,
+                        step_idx=step_idx_t,
                         detach_state=not keep_grad,
                     )
                     last_uma_aux = uma_aux
@@ -1261,12 +1325,46 @@ class PI05Policy(PreTrainedPolicy):
                 else:
                     z_mem = enc_out["q_obs"]
 
-                if keep_grad and self.config.use_afford_focus and aff_type_seq is not None and aff_dir_seq is not None and aff_valid_seq is not None:
+                if (
+                    keep_grad
+                    and self.config.use_afford_focus
+                    and aff_type_seq is not None
+                    and aff_dir_seq is not None
+                    and aff_valid_seq is not None
+                ):
                     t_type = (aff_type_seq[:, t] if aff_type_seq.ndim == 2 else aff_type_seq).to(device)
                     t_dir = (aff_dir_seq[:, t] if aff_dir_seq.ndim == 3 else aff_dir_seq).to(device)
                     t_val = (aff_valid_seq[:, t] if aff_valid_seq.ndim == 2 else aff_valid_seq).to(device)
-                    aff_l = compute_affordance_loss(enc_out, t_type, t_dir, t_val)
+                    t_rel_xyz = (
+                        (aff_rel_xyz_seq[:, t] if aff_rel_xyz_seq.ndim == 3 else aff_rel_xyz_seq).to(device)
+                        if aff_rel_xyz_seq is not None
+                        else None
+                    )
+                    t_pos_val = (
+                        (aff_pos_valid_seq[:, t] if aff_pos_valid_seq.ndim == 2 else aff_pos_valid_seq).to(device)
+                        if aff_pos_valid_seq is not None
+                        else None
+                    )
+                    aff_l = compute_affordance_loss(
+                        enc_out,
+                        t_type,
+                        t_dir,
+                        t_val,
+                        target_rel_xyz=t_rel_xyz,
+                        target_pos_valid=t_pos_val,
+                    )
+                    aff_cls_losses.append(aff_l["loss_aff_cls"])
+                    aff_dir_losses.append(aff_l["loss_aff_dir"])
+                    aff_pos_losses.append(aff_l["loss_aff_pos"])
                     aff_losses.append(aff_l["loss_affordance"])
+
+        if (
+            self.config.use_long_term_uma
+            and self.model.afford_uma is not None
+            and z_mem is not None
+            and last_enc_out is not None
+        ):
+            z_mem = self._fuse_memory_and_current(z_mem, last_enc_out["q_obs"])
 
         # Final step runs full PaliGemma + Flow-Matching Action Expert
         final_step_batch = {
@@ -1293,6 +1391,9 @@ class PI05Policy(PreTrainedPolicy):
             "loss_per_dim": losses.mean(dim=[0, 1]).detach().cpu().numpy().tolist(),
             "loss_action": float(l_action.detach().item()),
             "loss_affordance": float(l_aff.detach().item()),
+            "loss_aff_cls": float(torch.stack(aff_cls_losses).mean().detach().item()) if aff_cls_losses else 0.0,
+            "loss_aff_dir": float(torch.stack(aff_dir_losses).mean().detach().item()) if aff_dir_losses else 0.0,
+            "loss_aff_pos": float(torch.stack(aff_pos_losses).mean().detach().item()) if aff_pos_losses else 0.0,
             "loss_temporal": float(l_temp.detach().item()),
             "eta_mean": float(last_uma_aux["eta"].detach().mean().item()) if last_uma_aux else 0.0,
             "active_slots": float(last_uma_aux["active_slots"].detach().mean().item()) if last_uma_aux else 0.0,

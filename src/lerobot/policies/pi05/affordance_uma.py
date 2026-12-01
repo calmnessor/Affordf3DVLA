@@ -1,17 +1,19 @@
-"""Streamlined Affordance-UMA: Single-Gate Unified Read/Write 3D Affordance Memory.
+"""Affordance-Guided Selective UMA: Single-Gate Unified Read/Write 3D Affordance Memory.
 
-Stripped of redundant auxiliary heads (no write_gate_head, no insert_mlp, no exist_gamma):
-  - Single unified query Q^uni = [Q^obs (32); Q^read (16)]
-  - L=4 UMALayers (Self-Attn + Relative-Time-Biased Cross-Attn + FFN)
-  - Read stream:  Z^mem [B, 16, d_mem] -> GatedGeoFusion -> pi0.5
-  - Write stream: A^match -> single learned update gate eta_k -> updates slot feats & affordance state f^aff
-  - Simple parameter-free slot insertion/eviction: novel high-saliency observations (max A^match < tau)
-    fill free slots or replace the stalest slot (smallest last_step).
+Upgrades the single-gate UMA bank with:
+  1. Open-source memory primitives from MemoryVLA (`shihao1895/MemoryVLA`) & GeoMem-VLA
+     (`GeoMem-VLA/GeoMem-VLA`): `TimeStampEncoder` using real frame-index deltas and
+     ToMe-style cosine-similarity slot consolidation (`consolidate_closest_slot_pair`).
+  2. Affordance-guided selective matching: A_tilde = s_i * A^match filters low-saliency
+     background tokens before slot aggregation & memory update.
+  3. Match-confidence-protected update gate: eta_k = c_k * sigma(MLP(...)) keeps unmatched
+     historical slots near eta_k ≈ 0 across long horizons while preserving gradients.
+  4. Slot-count-invariant cosine novelty check (`max_cos_obs < novel_cos_threshold`) +
+     parameter-matched `use_uma=False` ablation (split equal depth across write/read streams).
 """
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 
 import torch
@@ -19,16 +21,18 @@ import torch.nn as nn
 import torch.nn.functional as F  # noqa: N812
 from torch import Tensor
 
+from lerobot.policies.common.memory_primitives import TimeStampEncoder, consolidate_closest_slot_pair
+
 
 @dataclass
 class AffordMemoryState:
     """Compact persistent 3D Affordance Memory slots carried across an episode."""
 
     feats: Tensor      # [B, M, D]  4D geometry + semantic features
-    aff: Tensor        # [B, M, 6]  [p_none, p_grasp, p_place, dir_x, dir_y, dir_z]
-    last_step: Tensor  # [B, M]     step index when slot was last updated
+    aff: Tensor        # [B, M, 9]  [p_none, p_grasp, p_place, dir(3), rel_xyz(3)]
+    last_step: Tensor  # [B, M]     real frame index when slot was last updated
     valid: Tensor      # [B, M]     bool active slot mask
-    cur_step: int = 0
+    cur_step: float = 0.0
 
     def detach(self) -> AffordMemoryState:
         return AffordMemoryState(
@@ -47,21 +51,6 @@ class AffordMemoryState:
             valid=self.valid.to(device),
             cur_step=self.cur_step,
         )
-
-
-class RelativeTimePE(nn.Module):
-    """Relative temporal Fourier encoding PE_T(t - t_k^m) for length generalization."""
-
-    def __init__(self, d_model: int, num_bands: int = 8, max_len: float = 512.0) -> None:
-        super().__init__()
-        freqs = (2.0 ** torch.arange(num_bands, dtype=torch.float32)) * math.pi / max_len
-        self.register_buffer("freqs", freqs, persistent=False)
-        self.proj = nn.Linear(2 * num_bands, d_model)
-
-    def forward(self, delta_t: Tensor) -> Tensor:
-        scaled = delta_t.float().clamp_min(0.0).unsqueeze(-1) * self.freqs
-        enc = torch.cat([torch.sin(scaled), torch.cos(scaled)], dim=-1)
-        return self.proj(enc.to(self.proj.weight.dtype))
 
 
 class BiasedCrossAttention(nn.Module):
@@ -148,86 +137,133 @@ class UMALayer(nn.Module):
 
 
 class AffordanceUMABank(nn.Module):
-    """Single-gate Unified Memory Attention (UMA) over persistent 3D Affordance slots."""
+    """Affordance-guided selective Unified Memory Attention over persistent memory slots."""
 
     def __init__(
         self,
-        d_mem: int = 768,
+        d_mem: int = 512,
         d_lang: int = 2048,
         num_read: int = 16,
-        num_layers: int = 4,
+        num_layers: int = 2,
         num_heads: int = 8,
         max_slots: int = 64,
-        novel_threshold: float = 0.15,
+        novel_cos_threshold: float = 0.65,
         use_uma: bool = True,
+        use_afford_write: bool = True,
+        aff_dim: int = 9,
     ) -> None:
         super().__init__()
+        eff_heads = num_heads
+        while eff_heads > 1 and d_mem % eff_heads != 0:
+            eff_heads //= 2
+
         self.d_mem = d_mem
         self.num_read = num_read
         self.num_layers = num_layers
         self.max_slots = max_slots
-        self.novel_threshold = novel_threshold
+        self.novel_cos_threshold = novel_cos_threshold
         self.use_uma = use_uma
+        self.use_afford_write = use_afford_write
+        self.aff_dim = aff_dim
 
         self.q_learn = nn.Parameter(torch.randn(1, num_read, d_mem) * 0.02)
         self.lang_proj = nn.Linear(d_lang, d_mem)
-        self.aff_slot_proj = nn.Linear(6, d_mem)
-        self.time_pe = RelativeTimePE(d_mem)
+        self.aff_slot_proj = nn.Linear(aff_dim, d_mem)
+        self.time_pe = TimeStampEncoder(d_mem, frequency_embedding_size=max(32, d_mem // 2))
         self.time_bias_proj = nn.Linear(d_mem, 1)
 
-        self.uma_layers = nn.ModuleList(
-            [UMALayer(d_mem, num_heads=num_heads) for _ in range(num_layers)]
-        )
-        if not use_uma:
+        if use_uma:
+            self.uma_layers = nn.ModuleList(
+                [UMALayer(d_mem, num_heads=eff_heads) for _ in range(num_layers)]
+            )
+            self.decoupled_read_layers = None
+        else:
+            # Parameter-matched decoupled ablation: split layer budget equally across write/read streams
+            dec_layers = max(1, num_layers // 2)
+            self.uma_layers = nn.ModuleList(
+                [UMALayer(d_mem, num_heads=eff_heads) for _ in range(dec_layers)]
+            )
             self.decoupled_read_layers = nn.ModuleList(
-                [UMALayer(d_mem, num_heads=num_heads) for _ in range(num_layers)]
+                [UMALayer(d_mem, num_heads=eff_heads) for _ in range(dec_layers)]
             )
 
-        # Single learned update gate eta_k (only gating mechanism in the memory bank)
+        # Single learned update gate eta_k (protected by match confidence c_k)
         self.eta_mlp = nn.Sequential(
             nn.Linear(d_mem + 1 + d_mem, 256),
             nn.ReLU(),
             nn.Linear(256, 1),
         )
+        # Residual update projection zero-initialized so feature space stays aligned with q_obs
         self.feat_update_proj = nn.Linear(d_mem, d_mem)
+        nn.init.zeros_(self.feat_update_proj.weight)
+        nn.init.zeros_(self.feat_update_proj.bias)
 
-    def _init_state(self, q_obs: Tensor, obs_aff: Tensor) -> AffordMemoryState:
+    def _init_state(
+        self,
+        q_obs: Tensor,
+        obs_aff: Tensor,
+        step_idx: Tensor | None = None,
+    ) -> AffordMemoryState:
         b, n_o, d = q_obs.shape
         device, dtype = q_obs.device, q_obs.dtype
         m = self.max_slots
         feats = torch.zeros(b, m, d, device=device, dtype=dtype)
-        aff = torch.zeros(b, m, 6, device=device, dtype=dtype)
+        aff = torch.zeros(b, m, self.aff_dim, device=device, dtype=dtype)
         last_step = torch.zeros(b, m, device=device, dtype=dtype)
         valid = torch.zeros(b, m, device=device, dtype=torch.bool)
 
+        init_t = (
+            step_idx.to(device=device, dtype=dtype)
+            if step_idx is not None
+            else torch.zeros(b, device=device, dtype=dtype)
+        )
         fill_n = min(n_o, m)
         feats[:, :fill_n] = q_obs[:, :fill_n]
         aff[:, :fill_n] = obs_aff[:, :fill_n]
+        last_step[:, :fill_n] = init_t.unsqueeze(1)
         valid[:, :fill_n] = True
-        return AffordMemoryState(feats=feats, aff=aff, last_step=last_step, valid=valid, cur_step=0)
+        return AffordMemoryState(
+            feats=feats,
+            aff=aff,
+            last_step=last_step,
+            valid=valid,
+            cur_step=float(init_t.max().item()) if init_t.numel() > 0 else 0.0,
+        )
 
     def step(
         self,
         state: AffordMemoryState | None,
-        q_obs: Tensor,        # [B, N_o, d_mem]
-        obs_aff: Tensor,      # [B, N_o, 6]
-        aff_score: Tensor,    # [B, N_o]
-        lang_pool: Tensor,    # [B, d_lang]
+        q_obs: Tensor,               # [B, N_o, d_mem]
+        obs_aff: Tensor,             # [B, N_o, aff_dim]
+        aff_score: Tensor,           # [B, N_o]
+        lang_pool: Tensor,           # [B, d_lang]
+        step_idx: Tensor | None = None,  # [B] real frame index
         detach_state: bool = False,
     ) -> tuple[Tensor, AffordMemoryState, dict[str, Tensor]]:
         b, n_o, _ = q_obs.shape
+        device, dtype = q_obs.device, q_obs.dtype
         if state is None:
-            state = self._init_state(q_obs, obs_aff)
+            state = self._init_state(q_obs, obs_aff, step_idx=step_idx)
+            cur_t = (
+                step_idx.to(device=device, dtype=dtype)
+                if step_idx is not None
+                else torch.zeros(b, device=device, dtype=dtype)
+            )
+        else:
+            cur_t = (
+                step_idx.to(device=device, dtype=dtype)
+                if step_idx is not None
+                else torch.full((b,), float(state.cur_step + 1.0), device=device, dtype=dtype)
+            )
 
-        cur_t = state.cur_step + 1
-        delta_t = (cur_t - state.last_step).clamp_min(0.0)
-        rel_t_pe = self.time_pe(delta_t)  # [B, M, D]
+        delta_t = (cur_t.unsqueeze(1) - state.last_step).clamp_min(0.0)  # [B, M]
+        rel_t_pe = self.time_pe(delta_t).to(dtype)                       # [B, M, D]
 
         mem_kv = state.feats + self.aff_slot_proj(state.aff) + rel_t_pe
-        time_bias_col = self.time_bias_proj(rel_t_pe).squeeze(-1)  # [B, M]
+        time_bias_col = self.time_bias_proj(rel_t_pe).squeeze(-1)        # [B, M]
 
-        q_read = self.q_learn.expand(b, -1, -1) + self.lang_proj(lang_pool.to(q_obs.dtype)).unsqueeze(1)
-        q_uni = torch.cat([q_obs, q_read], dim=1)  # [B, N_o + K, D]
+        q_read = self.q_learn.expand(b, -1, -1) + self.lang_proj(lang_pool.to(dtype)).unsqueeze(1)
+        q_uni = torch.cat([q_obs, q_read], dim=1)                        # [B, N_o + K, D]
         time_bias = time_bias_col.unsqueeze(1).expand(-1, n_o + self.num_read, -1)
 
         if self.use_uma:
@@ -238,6 +274,7 @@ class AffordanceUMABank(nn.Module):
             q_read_out = q_uni[:, n_o:]
             a_match = attn_weights[:, :n_o, :]  # [B, N_o, M]
         else:
+            assert self.decoupled_read_layers is not None
             q_obs_cur, q_read_cur = q_obs, q_read
             a_match = None
             tb_obs = time_bias[:, :n_o]
@@ -247,23 +284,38 @@ class AffordanceUMABank(nn.Module):
                 q_read_cur, _ = l_read(q_read_cur, mem_kv, state.valid, time_bias=tb_read, do_self_attn=True)
             q_obs_out, q_read_out = q_obs_cur, q_read_cur
 
-        # --- Single-gate differentiable memory update ---
+        # --- Affordance-guided selective write matching ---
+        a_tilde = aff_score.unsqueeze(-1) * a_match if self.use_afford_write else a_match  # [B, N_o, M]
         eps = 1e-6
-        w_k = a_match.sum(dim=1)  # [B, M]
+        w_k = a_tilde.sum(dim=1)  # [B, M]
         denom = w_k.unsqueeze(-1) + eps
-        aff_obs_agg = torch.bmm(a_match.transpose(1, 2), obs_aff) / denom
-        h_obs_agg = torch.bmm(a_match.transpose(1, 2), q_obs_out) / denom
+        aff_obs_agg = torch.bmm(a_tilde.transpose(1, 2), obs_aff) / denom
+        h_obs_agg = torch.bmm(a_tilde.transpose(1, 2), q_obs_out) / denom
+
+        # --- Match-confidence-protected single update gate ---
+        # Compare incoming `q_obs` against stored `state.feats` (before UMA cross-attn mixes slots in)
+        obs_norm = F.normalize(q_obs.float(), dim=-1, eps=1e-6)
+        slot_norm = F.normalize(state.feats.float(), dim=-1, eps=1e-6)
+        cos_mat = torch.bmm(obs_norm, slot_norm.transpose(1, 2))  # [B, N_o, M]
+        cos_mat_masked = torch.where(state.valid[:, None, :], cos_mat, torch.full_like(cos_mat, -1.0))
+
+        max_cos_k = cos_mat_masked.max(dim=1).values
+        cos_conf_k = ((max_cos_k - 0.30) / 0.70).clamp(0.0, 1.0)
+        c_k = (1.0 - torch.exp(-2.0 * w_k)) * cos_conf_k.detach().to(dtype)
 
         eta_in = torch.cat([h_obs_agg, w_k.unsqueeze(-1), rel_t_pe], dim=-1)
-        eta_k = torch.sigmoid(self.eta_mlp(eta_in).squeeze(-1)) * state.valid.float()  # [B, M]
+        eta_k = c_k * torch.sigmoid(self.eta_mlp(eta_in).squeeze(-1)) * state.valid.float()  # [B, M]
 
+        h_update = h_obs_agg + self.feat_update_proj(h_obs_agg)
         aff_new = (1.0 - eta_k.unsqueeze(-1)) * state.aff + eta_k.unsqueeze(-1) * aff_obs_agg
-        feats_new = (1.0 - eta_k.unsqueeze(-1)) * state.feats + eta_k.unsqueeze(-1) * self.feat_update_proj(h_obs_agg)
-        last_step_new = torch.where(eta_k > 0.25, torch.full_like(state.last_step, float(cur_t)), state.last_step)
+        feats_new = (1.0 - eta_k.unsqueeze(-1)) * state.feats + eta_k.unsqueeze(-1) * h_update
+        cur_t_expand = cur_t.unsqueeze(1).expand_as(state.last_step)
+        last_step_new = torch.where(eta_k > 0.25, cur_t_expand, state.last_step)
 
-        # --- Parameter-free novel hotspot insertion (fill free slot or evict stalest) ---
-        max_match = a_match.max(dim=2).values  # [B, N_o]
-        novel_mask = (max_match < self.novel_threshold) & (aff_score > 0.5)
+        # --- Cosine novelty check + ToMe slot consolidation (adapted from MemoryVLA/GeoMem-VLA) ---
+        max_cos_obs = cos_mat_masked.detach().max(dim=2).values  # [B, N_o]
+        sal_gate = (aff_score > 0.5) if self.use_afford_write else torch.ones_like(aff_score, dtype=torch.bool)
+        novel_mask = (max_cos_obs < self.novel_cos_threshold) & sal_gate
 
         feats_out = feats_new.clone()
         aff_out = aff_new.clone()
@@ -274,34 +326,37 @@ class AffordanceUMABank(nn.Module):
             novel_idx = torch.nonzero(novel_mask[bi], as_tuple=False).squeeze(-1)
             if novel_idx.numel() == 0:
                 continue
-            # Write top-2 most salient novel tokens per step to avoid slot churn
-            scores = aff_score[bi, novel_idx]
-            novel_idx = novel_idx[torch.argsort(scores, descending=True)[:2]]
+            priority = aff_score[bi, novel_idx] if self.use_afford_write else (1.0 - max_cos_obs[bi, novel_idx])
+            novel_idx = novel_idx[torch.argsort(priority, descending=True)[:2]]
             for oi in novel_idx.tolist():
                 free_slots = torch.nonzero(~valid_out[bi], as_tuple=False).squeeze(-1)
                 if free_slots.numel() > 0:
                     slot = int(free_slots[0].item())
                 else:
-                    slot = int(last_out[bi].argmin().item())
+                    slot = consolidate_closest_slot_pair(
+                        feats_out[bi], aff_out[bi], last_out[bi], valid_out[bi]
+                    )
                 feats_out[bi, slot] = q_obs_out[bi, oi]
                 aff_out[bi, slot] = obs_aff[bi, oi]
                 valid_out[bi, slot] = True
-                last_out[bi, slot] = float(cur_t)
+                last_out[bi, slot] = cur_t[bi]
 
         next_state = AffordMemoryState(
             feats=feats_out,
             aff=aff_out,
             last_step=last_out,
             valid=valid_out,
-            cur_step=cur_t,
+            cur_step=float(cur_t.max().item()) if cur_t.numel() > 0 else state.cur_step + 1.0,
         )
         if detach_state:
             next_state = next_state.detach()
 
         aux = {
             "eta": eta_k,
+            "c_k": c_k,
             "w_k": w_k,
             "a_match": a_match,
+            "a_tilde": a_tilde,
             "active_slots": valid_out.float().sum(dim=1),
         }
         return q_read_out, next_state, aux

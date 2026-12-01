@@ -147,12 +147,14 @@ def extract_episode_affordance_labels(
     """Derive self-supervised 3D affordance targets from a single episode trajectory.
 
     Returns dict of numpy arrays:
-        event_prior: [T] float32 in [0, 1]
-        is_keyframe: [T] bool
-        aff_xyz:     [T, 3] float32 (upcoming interaction 3D position)
-        aff_type:    [T] int64 (0=none, 1=grasp, 2=place)
-        aff_dir:     [T, 3] float32 (normalized post-interaction motion vector)
-        aff_valid:   [T] bool
+        event_prior:   [T] float32 in [0, 1]
+        is_keyframe:   [T] bool
+        aff_xyz:       [T, 3] float32 (upcoming interaction 3D position in base frame)
+        aff_rel_xyz:   [T, 3] float32 (eef[t_ev] - eef[t], relative 3D displacement)
+        aff_type:      [T] int64 (0=none, 1=grasp, 2=place)
+        aff_dir:       [T, 3] float32 (normalized post-interaction motion vector)
+        aff_valid:     [T] bool (True for all trajectory frames including `none` negatives)
+        aff_pos_valid: [T] bool (True where upcoming interaction exists for dir/pos losses)
     """
     cfg = cfg or KeyframeConfig()
     res = compute_keyframes(state, action, cfg=cfg, pos=pos)
@@ -180,9 +182,12 @@ def extract_episode_affordance_labels(
     events.sort(key=lambda x: x[0])
 
     aff_xyz = np.zeros((T, 3), dtype=np.float32)
+    aff_rel_xyz = np.zeros((T, 3), dtype=np.float32)
     aff_type = np.zeros(T, dtype=np.int64)
     aff_dir = np.zeros((T, 3), dtype=np.float32)
-    aff_valid = np.zeros(T, dtype=bool)
+    # Every trajectory frame has a valid class label (either grasp/place within lookahead or `none` negative)
+    aff_valid = np.ones(T, dtype=bool)
+    aff_pos_valid = np.zeros(T, dtype=bool)
 
     ev_ptr = 0
     for t in range(T):
@@ -192,6 +197,7 @@ def extract_episode_affordance_labels(
             t_ev, ev_type = events[ev_ptr]
             if (t_ev - t) <= max_lookahead:
                 aff_xyz[t] = eef[t_ev]
+                aff_rel_xyz[t] = eef[t_ev] - eef[t]
                 aff_type[t] = ev_type
                 t_future = min(t_ev + motion_horizon, T - 1)
                 delta = eef[t_future] - eef[t_ev]
@@ -204,13 +210,15 @@ def extract_episode_affordance_labels(
                     d_in = eef[t_ev] - eef[t_prev]
                     n_in = float(np.linalg.norm(d_in))
                     aff_dir[t] = (d_in / n_in) if n_in > 1e-5 else np.array([0.0, 0.0, 1.0], dtype=np.float32)
-                aff_valid[t] = True
+                aff_pos_valid[t] = True
 
     return {
         "event_prior": res.prior if res.prior is not None else res.keyframe.astype(np.float32),
         "is_keyframe": res.keyframe,
         "aff_xyz": aff_xyz,
+        "aff_rel_xyz": aff_rel_xyz,
         "aff_type": aff_type,
         "aff_dir": aff_dir,
         "aff_valid": aff_valid,
+        "aff_pos_valid": aff_pos_valid,
     }

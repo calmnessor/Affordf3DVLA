@@ -1,17 +1,18 @@
 #!/usr/bin/env python
-"""2xA100 DDP Training Script for Streamlined AffordMem-Pi0.5.
+"""2xA100 DDP Training Script for AffordMem-Pi0.5.
 
-Five clean ablation presets:
-  - baseline:             Vanilla pi0.5 fine-tuning (2D only, no memory)
-  - wnm_only:             pi0.5 + user's WNM VGGT-Omega 4-frame 4D geometry
-  - single_frame_afford:  + Affordance Focus Head (no long-term UMA)
-  - decoupled_uma:        + Affordance Focus + decoupled read/write memory
-  - full:                 Full AffordMem-Pi0.5 (WNM VGGT-Omega + Affordance Focus + Single-Gate UMA)
+Six thesis ablation presets matching the evaluation matrix (A-F):
+  A. baseline:             Vanilla pi0.5 fine-tuning (2D only, no WNM/memory)
+  B. wnm_only:             pi0.5 + user's WNM VGGT-Omega 4-frame 4D geometry
+  C. single_frame_afford:  + Language-Conditioned Affordance Focus (no UMA)
+  D. plain_uma:            + WNM + Plain UMA (no Affordance focusing/selective write)
+  E. decoupled_uma:        + Affordance Focus + parameter-matched decoupled memory
+  F. full:                 Full AffordMem-Pi0.5 (WNM + Task Affordance Focus + Selective UMA)
 
 Smoke test (runs offline without downloading pretrained weights):
-    python scripts/train_affordmem_pi05.py --smoke_test
+    python scripts/train_affordmem_pi05.py --smoke_test --ablation full
 
-2xA100 DDP training:
+2xA100 DDP training (uses dataset fps + official pi0.5 normalization & tokenizer):
     torchrun --nproc_per_node=2 scripts/train_affordmem_pi05.py \
         --ablation full \
         --repo_id HuggingFaceVLA/libero \
@@ -56,9 +57,20 @@ except ImportError:
     OBS_LANGUAGE_TOKENS = "observation.language.tokens"
     OBS_STATE = "observation.state"
 
+AFFORDMEM_EXTRA_KEYS = (
+    "wnm_geometry_history",
+    "aff_type",
+    "aff_dir",
+    "aff_rel_xyz",
+    "aff_xyz",
+    "aff_valid",
+    "aff_pos_valid",
+    "step_frame_indices",
+)
+
 
 class _SyntheticEpisodeDataset(Dataset):
-    """In-memory synthetic episode dataset for fast --smoke_test verification."""
+    """In-memory synthetic episode dataset (includes negative `none` frames + 3D rel offsets) for --smoke_test."""
 
     def __init__(self, num_episodes: int = 4, ep_len: int = 12, chunk_size: int = 10, image_size: int = 224):
         self.num_episodes = num_episodes
@@ -72,6 +84,9 @@ class _SyntheticEpisodeDataset(Dataset):
 
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         ep = idx // self.ep_len
+        mod = idx % 3
+        aff_type = mod  # exercises 0 (none), 1 (grasp), 2 (place)
+        is_pos = aff_type > 0
         return {
             "episode_index": torch.tensor(ep, dtype=torch.long),
             f"{OBS_IMAGES}.image": torch.rand(3, self.image_size, self.image_size),
@@ -80,9 +95,13 @@ class _SyntheticEpisodeDataset(Dataset):
             ACTION: torch.randn(self.chunk_size, 7),
             OBS_LANGUAGE_TOKENS: torch.randint(1, 1000, (16,)),
             OBS_LANGUAGE_ATTENTION_MASK: torch.ones(16, dtype=torch.bool),
-            "aff_type": torch.tensor(1 if (idx % 2 == 0) else 2, dtype=torch.long),
+            "task_lang_tokens": torch.randint(1, 1000, (12,)),
+            "task_lang_attention_mask": torch.ones(12, dtype=torch.bool),
+            "aff_type": torch.tensor(aff_type, dtype=torch.long),
             "aff_dir": torch.tensor([0.0, 0.0, 1.0], dtype=torch.float32),
+            "aff_rel_xyz": torch.tensor([0.05, -0.02, 0.08] if is_pos else [0.0, 0.0, 0.0], dtype=torch.float32),
             "aff_valid": torch.tensor(True, dtype=torch.bool),
+            "aff_pos_valid": torch.tensor(is_pos, dtype=torch.bool),
         }
 
 
@@ -102,6 +121,11 @@ def apply_ablation_preset(cfg, ablation: str) -> int:
         cfg.use_afford_focus = True
         cfg.use_long_term_uma = False
         return 1
+    if ablation == "plain_uma":
+        cfg.use_afford_focus = False
+        cfg.use_long_term_uma = True
+        cfg.afford_use_uma = True
+        return 6
     if ablation == "decoupled_uma":
         cfg.use_afford_focus = True
         cfg.use_long_term_uma = True
@@ -149,8 +173,52 @@ def maybe_apply_lora(policy, use_lora: bool, lora_r: int, lora_alpha: int) -> No
     policy.model.paligemma_with_expert.paligemma.model.language_model = get_peft_model(lm, lora_cfg)
 
 
+def _find_tokenizer_step(preprocessor):
+    for step in getattr(preprocessor, "steps", []):
+        if hasattr(step, "input_tokenizer") and hasattr(step, "_tokenize_text"):
+            return step
+    return None
+
+
+def preprocess_affordmem_batch(
+    batch: dict,
+    camera_keys: list[str],
+    preprocessor,
+    task_tokenizer,
+    device: torch.device,
+) -> dict:
+    """Run official pi0.5 preprocessing while preserving AffordMem tensors and pure task tokens."""
+    std_batch = dict(batch)
+    saved_extras = {k: std_batch.pop(k) for k in AFFORDMEM_EXTRA_KEYS if k in std_batch}
+    raw_tasks = std_batch.get("task")
+
+    for cam_key in camera_keys:
+        if cam_key in std_batch and std_batch[cam_key].dtype == torch.uint8:
+            std_batch[cam_key] = std_batch[cam_key].to(dtype=torch.float32) / 255.0
+
+    proc = preprocessor(std_batch)
+
+    # Pure task instructions (without discretized robot state) for Affordance & UMA
+    if raw_tasks is not None and task_tokenizer is not None:
+        task_list = [raw_tasks] if isinstance(raw_tasks, str) else list(raw_tasks)
+        cleaned = [f"Task: {str(t).strip().replace('_', ' ').replace(chr(10), ' ')}" for t in task_list]
+        tok = task_tokenizer._tokenize_text(cleaned)
+        proc["task_lang_tokens"] = tok["input_ids"].to(device)
+        proc["task_lang_attention_mask"] = tok["attention_mask"].to(device=device, dtype=torch.bool)
+
+    for k, v in saved_extras.items():
+        if k == "wnm_geometry_history":
+            # Keep 6D video history on CPU until forward_sequence streams step-by-step onto GPU
+            proc[k] = v.float() / 255.0 if v.dtype == torch.uint8 else v
+        elif isinstance(v, torch.Tensor):
+            proc[k] = v.to(device)
+        else:
+            proc[k] = v
+    return proc
+
+
 def build_smoke_policy(args: argparse.Namespace, device: torch.device):
-    """Build standalone streamlined AffordMem modules for offline smoke verification."""
+    """Build standalone AffordMem modules for offline smoke verification (no draccus needed)."""
     import importlib.util
     import types
     from dataclasses import dataclass
@@ -177,6 +245,7 @@ def build_smoke_policy(args: argparse.Namespace, device: torch.device):
             pkg.__path__ = [str(pkg_dir)]
             sys.modules[pkg_name] = pkg
 
+    _load_submod("lerobot.policies.common.memory_primitives", SRC_ROOT / "lerobot/policies/common/memory_primitives.py")
     wnm_mod = _load_submod("lerobot.policies.common.wnm_geometry_conditioner", SRC_ROOT / "lerobot/policies/common/wnm_geometry_conditioner.py")
     fusion_mod = _load_submod("lerobot.policies.common.gated_geo_fusion", SRC_ROOT / "lerobot/policies/common/gated_geo_fusion.py")
     enc_mod = _load_submod("lerobot.policies.pi05.affordance_encoder", SRC_ROOT / "lerobot/policies/pi05/affordance_encoder.py")
@@ -204,26 +273,62 @@ def build_smoke_policy(args: argparse.Namespace, device: torch.device):
         def __init__(self):
             super().__init__()
             self.wnm = MockWNMGeometryConditioner(output_dim=cfg.afford_d_mem, history_len=4, target_grid=(2, 4, 4), resolution=224)
-            self.enc = WNMAffordanceFocusEncoder(d_mem=cfg.afford_d_mem, use_afford_focus=cfg.use_afford_focus)
-            self.uma = AffordanceUMABank(d_mem=cfg.afford_d_mem, d_lang=512, num_read=16, num_layers=2, use_uma=cfg.afford_use_uma) if cfg.use_long_term_uma else None
+            self.lang_emb = torch.nn.Embedding(1024, 512)
+            self.enc = WNMAffordanceFocusEncoder(
+                d_mem=cfg.afford_d_mem, d_lang=512, num_heads=4, use_afford_focus=cfg.use_afford_focus, use_pos_head=True
+            )
+            self.uma = (
+                AffordanceUMABank(
+                    d_mem=cfg.afford_d_mem,
+                    d_lang=512,
+                    num_read=16,
+                    num_layers=2,
+                    num_heads=4,
+                    use_uma=cfg.afford_use_uma,
+                    use_afford_write=cfg.use_afford_focus,
+                )
+                if cfg.use_long_term_uma
+                else None
+            )
+            self.stream_emb = torch.nn.Parameter(torch.zeros(2, cfg.afford_d_mem))
             self.fusion = GatedGeoFusion(obs_dim=512, geo_dim=cfg.afford_d_mem, gate_bias_init=4.0)
             self.head = torch.nn.Linear(512, 7)
 
         def forward(self, batch):
+            if not cfg.use_wnm_geometry:
+                obs_tok = torch.randn(batch[ACTION].shape[0], 16, 512, device=device)
+                act_loss = torch.nn.functional.mse_loss(self.head(obs_tok.mean(dim=1)), batch[ACTION][:, -1].to(device))
+                return act_loss, {"loss_action": act_loss.item(), "eta_mean": 0.0, "loss_aff_pos": 0.0}
+
             wnm_seq = batch["wnm_geometry_history"].to(device)  # [B, S, 4, 3, H, W]
             b, s = wnm_seq.shape[:2]
-            lang_pool = torch.randn(b, 512, device=device)
+            lang_seq = self.lang_emb(torch.randint(1, 1000, (b, 8), device=device))
+            lang_mask = torch.ones(b, 8, dtype=torch.bool, device=device)
+            lang_pool = lang_seq.mean(dim=1)
+            step_indices = batch.get("step_frame_indices")
+
             state = None
             aff_losses = []
+            aff_pos_losses = []
             eta_mean = 0.0
+            last_eo = None
+            z_mem = None
             for t in range(s):
                 keep_grad = t >= (s - cfg.memory_bptt_steps)
+                step_t = step_indices[:, t].to(device) if step_indices is not None else None
                 with torch.set_grad_enabled(keep_grad):
                     g_tok = self.wnm(wnm_seq[:, t])
-                    eo = self.enc(g_tok)
+                    eo = self.enc(g_tok, lang_tokens=lang_seq, lang_mask=lang_mask)
+                    last_eo = eo
                     if self.uma is not None:
                         z_mem, state, aux = self.uma.step(
-                            state, eo["q_obs"], eo["obs_aff"], eo["aff_score"], lang_pool, detach_state=not keep_grad
+                            state,
+                            eo["q_obs"],
+                            eo["obs_aff"],
+                            eo["aff_score"],
+                            lang_pool,
+                            step_idx=step_t,
+                            detach_state=not keep_grad,
                         )
                         eta_mean = aux["eta"].mean().item()
                     else:
@@ -234,25 +339,34 @@ def build_smoke_policy(args: argparse.Namespace, device: torch.device):
                             batch["aff_type"][:, t].to(device),
                             batch["aff_dir"][:, t].to(device),
                             batch["aff_valid"][:, t].to(device),
+                            target_rel_xyz=batch["aff_rel_xyz"][:, t].to(device),
+                            target_pos_valid=batch["aff_pos_valid"][:, t].to(device),
                         )
                         aff_losses.append(cfg.loss_weight_affordance * al["loss_affordance"])
+                        aff_pos_losses.append(al["loss_aff_pos"])
+            if self.uma is not None and last_eo is not None:
+                z_mem = torch.cat(
+                    [z_mem + self.stream_emb[0].view(1, 1, -1), last_eo["q_obs"] + self.stream_emb[1].view(1, 1, -1)],
+                    dim=1,
+                )
             obs_tok = torch.randn(b, 16, 512, device=device)
             fused = self.fusion(obs_tok, z_mem)
             pred = self.head(fused.mean(dim=1))
             act_loss = torch.nn.functional.mse_loss(pred, batch[ACTION][:, -1].to(device))
             total = act_loss + (torch.stack(aff_losses).mean() if aff_losses else act_loss * 0.0)
-            return total, {"loss_action": act_loss.item(), "eta_mean": eta_mean}
+            pos_mean = torch.stack(aff_pos_losses).mean().item() if aff_pos_losses else 0.0
+            return total, {"loss_action": act_loss.item(), "eta_mean": eta_mean, "loss_aff_pos": pos_mean}
 
     return _SmokeAffordMemModule().to(device), window_size
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train Streamlined AffordMem-Pi0.5 on 2xA100.")
+    parser = argparse.ArgumentParser(description="Train AffordMem-Pi0.5 on 2xA100.")
     parser.add_argument(
         "--ablation",
         type=str,
         default="full",
-        choices=["baseline", "wnm_only", "single_frame_afford", "decoupled_uma", "full"],
+        choices=["baseline", "wnm_only", "single_frame_afford", "plain_uma", "decoupled_uma", "full"],
     )
     parser.add_argument("--pretrained_path", type=str, default="lerobot/pi05_base")
     parser.add_argument("--repo_id", type=str, default=None, help="LeRobot dataset repo_id (e.g., HuggingFaceVLA/libero).")
@@ -261,8 +375,13 @@ def main() -> None:
     parser.add_argument("--wnm_checkpoint", type=str, default=None)
     parser.add_argument("--wnm_code_path", type=str, default=None)
     parser.add_argument("--wnm_image_key", type=str, default="observation.images.image")
+    parser.add_argument("--allow_mock_wnm", action="store_true", help="Explicitly allow MockWNM for offline debugging.")
+    parser.add_argument("--afford_d_mem", type=int, default=512)
+    parser.add_argument("--afford_uma_layers", type=int, default=2)
+    parser.add_argument("--afford_num_read_tokens", type=int, default=16)
+    parser.add_argument("--afford_max_slots", type=int, default=64)
     parser.add_argument("--output_dir", type=str, default="outputs/affordmem_pi05")
-    parser.add_argument("--batch_size", type=int, default=4)
+    parser.add_argument("--batch_size", type=int, default=2)
     parser.add_argument("--steps", type=int, default=30000)
     parser.add_argument("--lr", type=float, default=2.5e-5)
     parser.add_argument("--grad_accum", type=int, default=2)
@@ -305,32 +424,85 @@ def main() -> None:
             loss, info = model(batch)
             loss.backward()
             opt.step()
-            print(f"[smoke step {step}] total={loss.item():.4f} action={info['loss_action']:.4f} eta={info['eta_mean']:.4f}")
+            print(
+                f"[smoke {args.ablation} step {step}] total={loss.item():.4f} "
+                f"action={info['loss_action']:.4f} pos={info['loss_aff_pos']:.4f} eta={info['eta_mean']:.4f}"
+            )
         if dist.is_initialized():
             dist.destroy_process_group()
         return
 
     if not args.repo_id:
         raise ValueError("--repo_id is required unless --smoke_test is passed")
+    if args.ablation != "baseline" and args.wnm_checkpoint is None and not args.allow_mock_wnm:
+        raise ValueError(
+            "Real VGGT-Omega requires --wnm_checkpoint (and --wnm_code_path); "
+            "pass --allow_mock_wnm only for synthetic debugging."
+        )
 
+    from lerobot.configs import FeatureType
     from lerobot.datasets.episode_window_dataset import EpisodeWindowDataset
-    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata
+    from lerobot.datasets.utils import dataset_to_policy_features
+    from lerobot.policies.factory import make_pre_post_processors
+    from lerobot.policies.pi05.configuration_pi05 import PI05Config
     from lerobot.policies.pi05.modeling_pi05 import PI05Policy
+    from lerobot.policies.pi05.processor_pi05 import make_pi05_pre_post_processors
 
-    policy = PI05Policy.from_pretrained(args.pretrained_path, strict=False)
-    policy.config.freeze_vision_encoder = True
-    policy.config.gradient_checkpointing = True
-    policy.config.wnm_geometry_checkpoint = args.wnm_checkpoint
-    policy.config.wnm_geometry_code_path = args.wnm_code_path
-    policy.config.wnm_geometry_image_key = args.wnm_image_key
-    policy.config.use_mock_wnm = args.wnm_checkpoint is None
-    window_size = apply_ablation_preset(policy.config, args.ablation)
+    ds_meta = LeRobotDatasetMetadata(args.repo_id, root=args.dataset_root)
+    fps = float(ds_meta.fps)
+    features = dataset_to_policy_features(ds_meta.features)
 
-    base_state = policy.state_dict()
-    policy = PI05Policy(policy.config)
-    policy.load_state_dict(base_state, strict=False)
+    cfg = PI05Config.from_pretrained(args.pretrained_path)
+    cfg.output_features = {k: ft for k, ft in features.items() if ft.type is FeatureType.ACTION}
+    cfg.input_features = {k: ft for k, ft in features.items() if k not in cfg.output_features}
+    cfg.freeze_vision_encoder = True
+    cfg.gradient_checkpointing = True
+    cfg.wnm_geometry_checkpoint = args.wnm_checkpoint
+    cfg.wnm_geometry_code_path = args.wnm_code_path
+    cfg.wnm_geometry_image_key = args.wnm_image_key
+    cfg.use_mock_wnm = args.allow_mock_wnm
+    cfg.afford_d_mem = args.afford_d_mem
+    cfg.afford_uma_layers = args.afford_uma_layers
+    cfg.afford_num_read_tokens = args.afford_num_read_tokens
+    cfg.afford_max_slots = args.afford_max_slots
+    window_size = apply_ablation_preset(cfg, args.ablation)
+
+    policy = PI05Policy.from_pretrained(args.pretrained_path, config=cfg, strict=False)
     maybe_apply_lora(policy, args.use_lora, args.lora_r, args.lora_alpha)
     policy.to(device)
+
+    try:
+        preprocessor, postprocessor = make_pre_post_processors(
+            policy_cfg=policy.config,
+            pretrained_path=args.pretrained_path,
+            dataset_stats=ds_meta.stats,
+            preprocessor_overrides={
+                "device_processor": {"device": str(device)},
+                "normalizer_processor": {
+                    "features": {**policy.config.input_features, **policy.config.output_features},
+                    "norm_map": policy.config.normalization_mapping,
+                    "stats": ds_meta.stats,
+                },
+            },
+            postprocessor_overrides={
+                "unnormalizer_processor": {
+                    "features": policy.config.output_features,
+                    "norm_map": policy.config.normalization_mapping,
+                    "stats": ds_meta.stats,
+                },
+            },
+        )
+    except Exception:
+        preprocessor, postprocessor = make_pi05_pre_post_processors(
+            policy.config,
+            dataset_stats=ds_meta.stats,
+        )
+        for st in getattr(preprocessor, "steps", []):
+            if hasattr(st, "device"):
+                st.device = str(device)
+
+    task_tokenizer = _find_tokenizer_step(preprocessor)
 
     train_model: torch.nn.Module = policy
     if world_size > 1:
@@ -339,7 +511,7 @@ def main() -> None:
     base_ds = LeRobotDataset(
         args.repo_id,
         root=args.dataset_root,
-        delta_timestamps={"action": [i / 20.0 for i in range(policy.config.chunk_size)]},
+        delta_timestamps={"action": [i / fps for i in range(policy.config.chunk_size)]},
     )
     ds = EpisodeWindowDataset(
         base_ds,
@@ -365,7 +537,9 @@ def main() -> None:
     out_dir = Path(args.output_dir)
     if is_main:
         out_dir.mkdir(parents=True, exist_ok=True)
+        print(f"[AffordMem-Pi0.5] repo={args.repo_id} fps={fps} ablation={args.ablation} d_mem={cfg.afford_d_mem} uma_layers={cfg.afford_uma_layers}")
 
+    camera_keys = list(ds_meta.camera_keys)
     global_step = 0
     epoch = 0
     optimizer.zero_grad(set_to_none=True)
@@ -374,8 +548,9 @@ def main() -> None:
             sampler.set_epoch(epoch)
         epoch += 1
         for micro_idx, batch in enumerate(loader):
+            proc_batch = preprocess_affordmem_batch(batch, camera_keys, preprocessor, task_tokenizer, device)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=torch.cuda.is_available()):
-                loss, info = train_model(batch)
+                loss, info = train_model(proc_batch)
                 scaled_loss = loss / args.grad_accum
             scaled_loss.backward()
 
@@ -390,16 +565,22 @@ def main() -> None:
                     print(
                         f"[step {global_step}/{args.steps}] loss={info.get('loss', loss.item()):.4f} "
                         f"act={info.get('loss_action', 0):.4f} aff={info.get('loss_affordance', 0):.4f} "
+                        f"(cls={info.get('loss_aff_cls', 0):.3f} dir={info.get('loss_aff_dir', 0):.3f} pos={info.get('loss_aff_pos', 0):.3f}) "
                         f"eta={info.get('eta_mean', 0):.3f} slots={info.get('active_slots', 0):.1f}"
                     )
                 if is_main and global_step % args.save_every == 0:
                     ckpt_dir = out_dir / f"step_{global_step:06d}"
                     policy.save_pretrained(ckpt_dir)
+                    preprocessor.save_pretrained(ckpt_dir)
+                    postprocessor.save_pretrained(ckpt_dir)
                 if global_step >= args.steps:
                     break
 
     if is_main:
-        policy.save_pretrained(out_dir / "final")
+        final_dir = out_dir / "final"
+        policy.save_pretrained(final_dir)
+        preprocessor.save_pretrained(final_dir)
+        postprocessor.save_pretrained(final_dir)
     if dist.is_initialized():
         dist.destroy_process_group()
 

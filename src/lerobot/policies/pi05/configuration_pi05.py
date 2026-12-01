@@ -125,13 +125,16 @@ class PI05Config(PreTrainedConfig):
     wnm_geometry_adapter_blocks: int = 2
     wnm_geometry_target_grid: tuple[int, int, int] = (2, 4, 4)
 
-    # Streamlined Affordance-UMA settings
-    afford_d_mem: int = 768
+    # Streamlined Affordance-UMA settings (lightweight 2xA100 defaults)
+    afford_d_mem: int = 512
     afford_num_read_tokens: int = 16
-    afford_uma_layers: int = 4
+    afford_uma_layers: int = 2
     afford_uma_heads: int = 8
     afford_max_slots: int = 64
-    afford_novel_threshold: float = 0.15
+    afford_novel_cos_threshold: float = 0.65
+    afford_novel_threshold: float = 0.15  # Deprecated alias retained for backward config compatibility
+    afford_use_pos_head: bool = True
+    afford_concat_current_geom: bool = True
     memory_bptt_steps: int = 2
 
     # Clean 2-loss objective (+ optional static temporal consistency)

@@ -60,15 +60,14 @@ class GatedGeoFusion(nn.Module):
 
 
 class ZeroInitPrefixProjector(nn.Module):
-    """Alternative injection mode: projects memory readout tokens to LLM prefix width with zero init."""
+    """Alternative injection mode: projects memory readout tokens to LLM prefix width with single zero-init scale."""
 
     def __init__(self, geo_dim: int, llm_dim: int) -> None:
         super().__init__()
         self.norm = nn.LayerNorm(geo_dim)
         self.proj = nn.Linear(geo_dim, llm_dim)
+        # Only `scale` is zero-initialized (not proj weights) so gradients flow cleanly from step 0.
         self.scale = nn.Parameter(torch.zeros(1))
-        nn.init.zeros_(self.proj.weight)
-        nn.init.zeros_(self.proj.bias)
 
     def forward(self, z_mem: torch.Tensor) -> torch.Tensor:
         return self.proj(self.norm(z_mem)) * torch.tanh(self.scale)

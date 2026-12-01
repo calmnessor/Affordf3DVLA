@@ -151,15 +151,26 @@ class EpisodeWindowDataset(Dataset):
                 out[lk] = cur_frame[lk]
         if "task" in cur_frame:
             out["task"] = cur_frame["task"]
+        out["step_frame_indices"] = torch.tensor(local_positions, dtype=torch.float32)
 
+        target_keys = ("aff_type", "aff_dir", "aff_rel_xyz", "aff_xyz", "aff_valid", "aff_pos_valid")
         if cache is not None:
             pos_t = torch.tensor(local_positions, dtype=torch.long)
-            for ck in ("aff_type", "aff_dir", "aff_valid"):
+            for ck in target_keys:
                 if ck in cache:
                     out[ck] = cache[ck][pos_t]
         else:
-            for ck in ("aff_type", "aff_dir", "aff_valid"):
+            for ck in target_keys:
                 if ck in cur_frame:
                     out[ck] = torch.stack([torch.as_tensor(self.base[ep_indices[p]][ck]) for p in local_positions], dim=0)
+
+        # Backwards compatibility with older precomputed caches missing negative/relative-3D fields
+        if "aff_type" in out:
+            if "aff_pos_valid" not in out:
+                base_valid = out["aff_valid"].bool() if "aff_valid" in out else torch.ones_like(out["aff_type"], dtype=torch.bool)
+                out["aff_pos_valid"] = base_valid & (out["aff_type"] > 0)
+            if "aff_rel_xyz" not in out:
+                out["aff_rel_xyz"] = torch.zeros(len(local_positions), 3, dtype=torch.float32)
+            out["aff_valid"] = torch.ones_like(out["aff_type"], dtype=torch.bool)
 
         return out
